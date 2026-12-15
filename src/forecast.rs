@@ -1,0 +1,594 @@
+use crate::db::{self, ErrorMetric, Forecast, Price};
+use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+const WINDOW: usize = 21;
+const AHEAD: usize = 5;
+const LINEAR: &str = "linear";
+const QUADRATIC: &str = "quadratic";
+const PATTERN: &str = "pattern";
+const NEURAL: &str = "neural";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Network {
+    input_hidden: Vec<Vec<f64>>,
+    hidden_bias: Vec<f64>,
+    hidden_output: Vec<Vec<f64>>,
+    output_hidden: Vec<f64>,
+    output_hidden_bias: Vec<f64>,
+    output_bias: f64,
+}
+
+impl Network {
+    fn new() -> Self {
+        let mut rng = StdRng::seed_from_u64(0x50534d53544f434b);
+        let input_hidden = (0..16)
+            .map(|_| {
+                (0..WINDOW)
+                    .map(|_| rand::Rng::random_range(&mut rng, -0.15..0.15))
+                    .collect()
+            })
+            .collect();
+        let hidden_output = (0..8)
+            .map(|_| {
+                (0..16)
+                    .map(|_| rand::Rng::random_range(&mut rng, -0.15..0.15))
+                    .collect()
+            })
+            .collect();
+        Self {
+            input_hidden,
+            hidden_bias: vec![0.0; 16],
+            hidden_output,
+            output_hidden: (0..8)
+                .map(|_| rand::Rng::random_range(&mut rng, -0.15..0.15))
+                .collect(),
+            output_hidden_bias: vec![0.0; 8],
+            output_bias: 0.0,
+        }
+    }
+
+    fn predict(&self, input: &[f64]) -> f64 {
+        let first: Vec<f64> = self
+            .input_hidden
+            .iter()
+            .zip(&self.hidden_bias)
+            .map(|(weights, bias)| {
+                (weights.iter().zip(input).map(|(w, x)| w * x).sum::<f64>() + bias).tanh()
+            })
+            .collect();
+        let second: Vec<f64> = self
+            .hidden_output
+            .iter()
+            .zip(&self.output_hidden_bias)
+            .map(|(weights, bias)| {
+                (weights.iter().zip(&first).map(|(w, x)| w * x).sum::<f64>() + bias).tanh()
+            })
+            .collect();
+        self.output_bias
+            + second
+                .iter()
+                .zip(&self.output_hidden)
+                .map(|(activation, weight)| activation * weight)
+                .sum::<f64>()
+    }
+
+    fn train_one(&mut self, input: &[f64], target: f64, learning_rate: f64) {
+        let first_pre: Vec<f64> = self
+            .input_hidden
+            .iter()
+            .zip(&self.hidden_bias)
+            .map(|(weights, bias)| {
+                weights.iter().zip(input).map(|(w, x)| w * x).sum::<f64>() + bias
+            })
+            .collect();
+        let first: Vec<f64> = first_pre.iter().map(|value| value.tanh()).collect();
+        let second_pre: Vec<f64> = self
+            .hidden_output
+            .iter()
+            .zip(&self.output_hidden_bias)
+            .map(|(weights, bias)| {
+                weights.iter().zip(&first).map(|(w, x)| w * x).sum::<f64>() + bias
+            })
+            .collect();
+        let second: Vec<f64> = second_pre.iter().map(|value| value.tanh()).collect();
+        let prediction = self.output_bias
+            + second
+                .iter()
+                .zip(&self.output_hidden)
+                .map(|(activation, weight)| activation * weight)
+                .sum::<f64>();
+        let output_delta = 2.0 * (prediction - target);
+        let second_delta: Vec<f64> = second
+            .iter()
+            .zip(&self.output_hidden)
+            .map(|(activation, weight)| output_delta * weight * (1.0 - activation * activation))
+            .collect();
+        let first_delta: Vec<f64> = (0..first.len())
+            .map(|index| {
+                let propagated: f64 = self
+                    .hidden_output
+                    .iter()
+                    .zip(&second_delta)
+                    .map(|(weights, delta)| weights[index] * delta)
+                    .sum();
+                propagated * (1.0 - first[index] * first[index])
+            })
+            .collect();
+
+        for (weight, activation) in self.output_hidden.iter_mut().zip(&second) {
+            *weight -= learning_rate * output_delta * activation;
+        }
+        for (weights, delta) in self.hidden_output.iter_mut().zip(&second_delta) {
+            for (weight, activation) in weights.iter_mut().zip(&first) {
+                *weight -= learning_rate * delta * activation;
+            }
+        }
+        for (bias, delta) in self.output_hidden_bias.iter_mut().zip(&second_delta) {
+            *bias -= learning_rate * delta;
+        }
+        for (weights, delta) in self.input_hidden.iter_mut().zip(&first_delta) {
+            for (weight, value) in weights.iter_mut().zip(input) {
+                *weight -= learning_rate * delta * value;
+            }
+        }
+        for (bias, delta) in self.hidden_bias.iter_mut().zip(&first_delta) {
+            *bias -= learning_rate * delta;
+        }
+        self.output_bias -= learning_rate * output_delta;
+    }
+}
+
+#[derive(Clone)]
+struct Example {
+    date: String,
+    input: Vec<f64>,
+    target: f64,
+}
+
+pub fn refresh_patterns(conn: &Connection) -> Result<()> {
+    for stock in db::stocks(conn)? {
+        let prices = db::prices(conn, &stock.ticker)?;
+        if prices.len() < WINDOW + AHEAD {
+            continue;
+        }
+        let next_start = db::latest_pattern_start(conn, &stock.ticker)?
+            .and_then(|date| prices.iter().position(|price| price.date == date))
+            .map_or(0, |index| index + 1);
+        for start in next_start..=prices.len() - WINDOW - AHEAD {
+            let window = &prices[start..start + WINDOW];
+            let max_val = window
+                .iter()
+                .map(|price| price.close)
+                .fold(f64::MIN, f64::max);
+            let normalized: Vec<f64> = window.iter().map(|price| price.close / max_val).collect();
+            let target_norm = prices[start + WINDOW + AHEAD - 1].close / max_val;
+            db::put_pattern(
+                conn,
+                &stock.ticker,
+                &prices[start].date,
+                max_val,
+                &normalized,
+                target_norm,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn model_needs_training(conn: &Connection) -> Result<bool> {
+    if db::load_model::<Network>(conn)?.is_none() {
+        return Ok(true);
+    }
+    let Some(training_date) = db::model_training_date(conn)? else {
+        return Ok(true);
+    };
+    let latest: Option<String> =
+        conn.query_row("SELECT MAX(date) FROM prices", [], |row| row.get(0))?;
+    let Some(latest) = latest else {
+        return Ok(true);
+    };
+    let trained = NaiveDate::parse_from_str(&training_date, "%Y-%m-%d")
+        .with_context(|| format!("invalid network training date {training_date}"))?;
+    let latest = NaiveDate::parse_from_str(&latest, "%Y-%m-%d")
+        .with_context(|| format!("invalid latest price date {latest}"))?;
+    Ok((latest - trained).num_days() >= 30)
+}
+
+pub fn train_model(conn: &Connection) -> Result<()> {
+    let series = load_series(conn)?;
+    let all_dates: Vec<String> = series
+        .iter()
+        .flat_map(|(_, prices)| prices.iter().map(|price| price.date.clone()))
+        .collect();
+    let mut sorted_dates = all_dates;
+    sorted_dates.sort();
+    sorted_dates.dedup();
+    if sorted_dates.len() < 30 {
+        bail!("at least 30 distinct trading dates are required to train the neural network");
+    }
+    let cutoff_index = (sorted_dates.len() * 4 / 5)
+        .max(1)
+        .min(sorted_dates.len() - 1);
+    let cutoff = &sorted_dates[cutoff_index];
+    let mut examples = Vec::new();
+    for (_, prices) in &series {
+        examples.extend(
+            examples_for(prices)
+                .into_iter()
+                .filter(|example| example.date <= *cutoff),
+        );
+    }
+    if examples.len() < 20 {
+        bail!("not enough historical training windows; at least 20 are required");
+    }
+    examples.sort_by(|left, right| left.date.cmp(&right.date));
+    if examples.len() > 20_000 {
+        let stride = examples.len().div_ceil(20_000);
+        examples = examples.into_iter().step_by(stride).collect();
+    }
+    let mut model = Network::new();
+    let mut rng = StdRng::seed_from_u64(0x4e455552414c);
+    for _ in 0..8 {
+        examples.shuffle(&mut rng);
+        for example in &examples {
+            model.train_one(&example.input, example.target, 0.002);
+        }
+    }
+    db::save_model(conn, &model, cutoff)?;
+    calculate_metrics(conn, &series, &model, cutoff)?;
+    println!(
+        "Trained neural network on {} historical windows through {cutoff}.",
+        examples.len()
+    );
+    Ok(())
+}
+
+pub fn calculate_and_store(conn: &Connection) -> Result<()> {
+    let model = db::load_model::<Network>(conn)?
+        .map(|(model, _)| model)
+        .context("neural network is not trained; run --train")?;
+    let mut forecasts = Vec::new();
+    for stock in db::stocks(conn)? {
+        let prices = db::prices(conn, &stock.ticker)?;
+        if prices.len() < WINDOW {
+            continue;
+        }
+        let window = &prices[prices.len() - WINDOW..];
+        let values: Vec<f64> = window.iter().map(|price| price.close).collect();
+        let max_val = values.iter().copied().fold(f64::MIN, f64::max);
+        let normalized: Vec<f64> = values.iter().map(|value| value / max_val).collect();
+        let current_price = *values.last().unwrap();
+        let patterns = db::patterns(conn, &stock.ticker)?;
+        let methods = [
+            (LINEAR, linear_forecast(&values)),
+            (QUADRATIC, quadratic_forecast(&values)),
+            (
+                PATTERN,
+                pattern_forecast(&normalized, max_val, &patterns).unwrap_or(f64::NAN),
+            ),
+            (NEURAL, model.predict(&normalized) * max_val),
+        ];
+        for (method, projected_price) in methods {
+            if projected_price.is_finite() && projected_price > 0.0 {
+                forecasts.push(Forecast {
+                    ticker: stock.ticker.clone(),
+                    name: stock.name.clone(),
+                    method: method.to_owned(),
+                    projected_price,
+                });
+            }
+        }
+        if !current_price.is_finite() {
+            bail!("non-finite current price encountered for {}", stock.ticker);
+        }
+    }
+    if forecasts.is_empty() {
+        bail!("no stocks have at least 21 stored trading-day prices");
+    }
+    let date = conn.query_row("SELECT MAX(date) FROM prices", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    db::store_forecasts(conn, &date, &forecasts)?;
+    Ok(())
+}
+
+fn load_series(conn: &Connection) -> Result<Vec<(String, Vec<Price>)>> {
+    db::stocks(conn)?
+        .into_iter()
+        .map(|stock| Ok((stock.ticker.clone(), db::prices(conn, &stock.ticker)?)))
+        .collect()
+}
+
+fn examples_for(prices: &[Price]) -> Vec<Example> {
+    if prices.len() < WINDOW + AHEAD {
+        return Vec::new();
+    }
+    (0..=prices.len() - WINDOW - AHEAD)
+        .map(|start| {
+            let window = &prices[start..start + WINDOW];
+            let max_val = window
+                .iter()
+                .map(|price| price.close)
+                .fold(f64::MIN, f64::max);
+            Example {
+                date: prices[start + WINDOW + AHEAD - 1].date.clone(),
+                input: window.iter().map(|price| price.close / max_val).collect(),
+                target: prices[start + WINDOW + AHEAD - 1].close / max_val,
+            }
+        })
+        .collect()
+}
+
+fn linear_forecast(values: &[f64]) -> f64 {
+    let n = values.len() as f64;
+    let mean_x = (n - 1.0) / 2.0;
+    let mean_y = values.iter().sum::<f64>() / n;
+    let numerator: f64 = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (index as f64 - mean_x) * (value - mean_y))
+        .sum();
+    let denominator: f64 = (0..values.len())
+        .map(|index| (index as f64 - mean_x).powi(2))
+        .sum();
+    let slope = numerator / denominator;
+    mean_y + slope * (values.len() as f64 + (AHEAD - 1) as f64 - mean_x)
+}
+
+fn quadratic_forecast(values: &[f64]) -> f64 {
+    let n = values.len() as f64;
+    let sx = (0..values.len()).map(|x| x as f64).sum::<f64>();
+    let sx2 = (0..values.len()).map(|x| (x as f64).powi(2)).sum::<f64>();
+    let sx3 = (0..values.len()).map(|x| (x as f64).powi(3)).sum::<f64>();
+    let sx4 = (0..values.len()).map(|x| (x as f64).powi(4)).sum::<f64>();
+    let sy = values.iter().sum::<f64>();
+    let sxy = values
+        .iter()
+        .enumerate()
+        .map(|(x, y)| x as f64 * y)
+        .sum::<f64>();
+    let sx2y = values
+        .iter()
+        .enumerate()
+        .map(|(x, y)| (x as f64).powi(2) * y)
+        .sum::<f64>();
+    let coefficients = solve_3x3(
+        [[sx4, sx3, sx2], [sx3, sx2, sx], [sx2, sx, n]],
+        [sx2y, sxy, sy],
+    );
+    let x = values.len() as f64 + (AHEAD - 1) as f64;
+    coefficients[0] * x * x + coefficients[1] * x + coefficients[2]
+}
+
+fn solve_3x3(mut matrix: [[f64; 3]; 3], mut result: [f64; 3]) -> [f64; 3] {
+    for pivot in 0..3 {
+        let best = (pivot..3)
+            .max_by(|left, right| {
+                matrix[*left][pivot]
+                    .abs()
+                    .total_cmp(&matrix[*right][pivot].abs())
+            })
+            .unwrap_or(pivot);
+        matrix.swap(pivot, best);
+        result.swap(pivot, best);
+        if matrix[pivot][pivot].abs() < 1e-12 {
+            return [0.0, 0.0, result.iter().sum::<f64>() / 3.0];
+        }
+        let divisor = matrix[pivot][pivot];
+        for value in matrix[pivot].iter_mut().skip(pivot) {
+            *value /= divisor;
+        }
+        result[pivot] /= divisor;
+        for row in 0..3 {
+            if row == pivot {
+                continue;
+            }
+            let factor = matrix[row][pivot];
+            for column in pivot..3 {
+                matrix[row][column] -= factor * matrix[pivot][column];
+            }
+            result[row] -= factor * result[pivot];
+        }
+    }
+    result
+}
+
+fn pattern_forecast(normalized: &[f64], max_val: f64, patterns: &[(Vec<f64>, f64)]) -> Option<f64> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut distances: Vec<(f64, f64)> = patterns
+        .iter()
+        .filter(|(window, _)| window.len() == normalized.len())
+        .map(|(window, target)| {
+            let distance = normalized
+                .iter()
+                .zip(window)
+                .map(|(current, historical)| (current - historical).abs())
+                .sum();
+            (distance, *target)
+        })
+        .collect();
+    distances.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let count = distances.len().min(10);
+    if count == 0 {
+        return None;
+    }
+    Some(
+        distances
+            .iter()
+            .take(count)
+            .map(|(_, target)| target)
+            .sum::<f64>()
+            / count as f64
+            * max_val,
+    )
+}
+
+fn calculate_metrics(
+    conn: &Connection,
+    series: &[(String, Vec<Price>)],
+    model: &Network,
+    cutoff: &str,
+) -> Result<()> {
+    let methods = [LINEAR, QUADRATIC, PATTERN, NEURAL];
+    let mut errors: Vec<Vec<f64>> = methods.iter().map(|_| Vec::new()).collect();
+    for (_, prices) in series {
+        if prices.len() < WINDOW + AHEAD {
+            continue;
+        }
+        let first = (0..=prices.len() - WINDOW - AHEAD)
+            .find(|start| prices[start + WINDOW + AHEAD - 1].date.as_str() > cutoff);
+        let Some(first) = first else {
+            continue;
+        };
+        let end = prices.len() - WINDOW - AHEAD;
+        let step = ((end.saturating_sub(first) + 1) / 20).max(1);
+        for start in (first..=end).step_by(step) {
+            let values: Vec<f64> = prices[start..start + WINDOW]
+                .iter()
+                .map(|price| price.close)
+                .collect();
+            let max_val = values.iter().copied().fold(f64::MIN, f64::max);
+            let normalized: Vec<f64> = values.iter().map(|value| value / max_val).collect();
+            let target = prices[start + WINDOW + AHEAD - 1].close;
+            let known_through = start + WINDOW - 1;
+            let pattern = historical_pattern_at(prices, start, known_through);
+            let predictions = [
+                linear_forecast(&values),
+                quadratic_forecast(&values),
+                pattern.unwrap_or(f64::NAN),
+                model.predict(&normalized) * max_val,
+            ];
+            for (index, prediction) in predictions.into_iter().enumerate() {
+                if prediction.is_finite() && prediction > 0.0 {
+                    errors[index].push((prediction - target).abs());
+                }
+            }
+        }
+    }
+    let metrics: Vec<ErrorMetric> = methods
+        .iter()
+        .enumerate()
+        .filter_map(|(index, method)| summarize_errors(method, &errors[index]))
+        .collect();
+    db::store_metrics(conn, &metrics)?;
+    Ok(())
+}
+
+fn historical_pattern_at(prices: &[Price], start: usize, known_through: usize) -> Option<f64> {
+    let earliest = start.saturating_sub(252);
+    let current_window = &prices[start..start + WINDOW];
+    let current_max = current_window
+        .iter()
+        .map(|price| price.close)
+        .fold(f64::MIN, f64::max);
+    let mut candidates: Vec<(f64, f64)> = (earliest..start)
+        .filter(|candidate| candidate + WINDOW + AHEAD - 1 <= known_through)
+        .map(|candidate| {
+            let historical = &prices[candidate..candidate + WINDOW];
+            let max_val = historical
+                .iter()
+                .map(|price| price.close)
+                .fold(f64::MIN, f64::max);
+            let distance: f64 = current_window
+                .iter()
+                .zip(historical)
+                .map(|(current, previous)| {
+                    (current.close / current_max - previous.close / max_val).abs()
+                })
+                .sum();
+            let target = prices[candidate + WINDOW + AHEAD - 1].close / max_val;
+            (distance, target)
+        })
+        .collect();
+    candidates.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let count = candidates.len().min(10);
+    (count > 0).then(|| {
+        candidates
+            .iter()
+            .take(count)
+            .map(|(_, target)| target)
+            .sum::<f64>()
+            / count as f64
+            * current_max
+    })
+}
+
+fn summarize_errors(method: &str, errors: &[f64]) -> Option<ErrorMetric> {
+    if errors.is_empty() {
+        return None;
+    }
+    let mean = errors.iter().sum::<f64>() / errors.len() as f64;
+    let variance = errors
+        .iter()
+        .map(|error| (error - mean).powi(2))
+        .sum::<f64>()
+        / errors.len() as f64;
+    Some(ErrorMetric {
+        method: method.to_owned(),
+        mean_abs_error: mean,
+        stddev_abs_error: variance.sqrt(),
+        sample_count: errors.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_methods_project_constant_series_without_drift() {
+        let values = vec![42.0; WINDOW];
+        assert!((linear_forecast(&values) - 42.0).abs() < 1e-8);
+        assert!((quadratic_forecast(&values) - 42.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn regression_methods_evaluate_five_sessions_after_the_window() {
+        let linear: Vec<f64> = (0..WINDOW).map(|x| 2.0 * x as f64 + 3.0).collect();
+        let quadratic: Vec<f64> = (0..WINDOW)
+            .map(|x| (x as f64).powi(2) + 2.0 * x as f64 + 1.0)
+            .collect();
+        assert!((linear_forecast(&linear) - 53.0).abs() < 1e-8);
+        assert!((quadratic_forecast(&quadratic) - 676.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn matching_uses_ten_nearest_and_scales_to_current_prices() {
+        let input = vec![1.0; WINDOW];
+        let patterns: Vec<(Vec<f64>, f64)> = (0..12)
+            .map(|index| (vec![1.0; WINDOW], index as f64))
+            .collect();
+        assert_eq!(pattern_forecast(&input, 100.0, &patterns), Some(450.0));
+    }
+
+    #[test]
+    fn network_output_has_finite_value() {
+        let model = Network::new();
+        let prediction = model.predict(&[1.0; WINDOW]);
+        assert!(prediction.is_finite());
+    }
+
+    #[test]
+    fn historical_pattern_backtest_does_not_read_future_prices() {
+        let mut prices: Vec<Price> = (0..80)
+            .map(|index| Price {
+                date: format!("2025-01-{index:02}"),
+                close: 50.0 + (index as f64 * 0.7).sin() * 5.0 + index as f64,
+            })
+            .collect();
+        let before = historical_pattern_at(&prices, 30, 50).unwrap();
+        for price in &mut prices[51..] {
+            price.close = 10_000.0;
+        }
+        let after = historical_pattern_at(&prices, 30, 50).unwrap();
+        assert_eq!(before, after);
+    }
+}

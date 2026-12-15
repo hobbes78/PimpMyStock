@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="S&P 500 five-session forecast dashboard">
+  <title>Pimp My Stock — Daily Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="hero">
+    <p class="eyebrow">S&amp;P 500 · Daily research dashboard</p>
+    <h1>Pimp My Stock</h1>
+    <p>Five-session model projections based on adjusted daily closing prices.</p>
+    <p class="as-of">Latest stored market session: <strong>{{date}}</strong></p>
+  </header>
+  <main>
+    <section class="signals">
+      <article class="signal signal-all">
+        <h2>Consensus upside</h2>
+        <p>Stocks projected above their latest close by all four methods.</p>
+        <ul>{{all_picks}}</ul>
+      </article>
+      <article class="signal signal-accurate">
+        <h2>Lowest-error methods</h2>
+        <p>Stocks projected higher by the two methods with the lowest historical MAE.</p>
+        <ul>{{best_picks}}</ul>
+      </article>
+    </section>
+    <section>
+      <h2>Historical forecast error</h2>
+      <p class="muted">Walk-forward holdout; mean and standard deviation of absolute error.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Method</th><th>Mean absolute error</th><th>Std. deviation</th><th>Samples</th></tr></thead>
+          <tbody>{{metrics}}</tbody>
+        </table>
+      </div>
+    </section>
+    <section>
+      <h2>Five-session projections</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Ticker</th><th>Company</th><th>Latest close</th><th>Linear</th><th>Quadratic</th><th>Pattern</th><th>Neural</th></tr>
+          </thead>
+          <tbody>{{stocks}}</tbody>
+        </table>
+      </div>
+    </section>
+    <p class="disclaimer">For informational and educational use only. Forecasts are estimates, not investment advice or guarantees of future performance.</p>
+  </main>
+</body>
+</html>

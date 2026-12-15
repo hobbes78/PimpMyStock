@@ -1,0 +1,53 @@
+# Pimp My Stock
+
+A Rust CLI that maintains S&P 500 adjusted-price history, calculates four five-session forecasts, and regenerates a static HTML dashboard.
+
+## Project structure
+
+- `src/main.rs` — command-line actions, app-data paths, and daily workflow.
+- `src/provider.rs` — S&P constituents and Yahoo Finance chart-history ingestion.
+- `src/db.rs` — SQLite schema and persistence.
+- `src/forecast.rs` — regression, historical-pattern matching, a feedforward neural network, and walk-forward error estimates.
+- `src/site.rs` — static dashboard rendering.
+- `templates/` — HTML and CSS templates.
+
+## Storage and dependencies
+
+The database is `pimp-my-stock.sqlite3` in the platform's standard application data directory (`%APPDATA%\PimpMyStock\PimpMyStock` on Windows, the application data directory on macOS/Linux). `--data-dir` overrides it.
+
+The SQLite schema stores:
+
+- `stocks(ticker, name, sector)` and `prices(ticker, date, close)` with a foreign key and `(ticker, date)` primary key.
+- `pattern_windows` for persisted normalized 21-session inputs and their known five-session targets.
+- `forecasts`, `error_metrics`, and singleton `model_weights` for generated results and the serialized neural network.
+
+The crate uses `clap` for CLI parsing, `directories` for platform paths, `reqwest` and `scraper` for public data, `rusqlite` for SQLite, `serde` for model persistence, and `chrono` for dates. Price history uses Yahoo's split-adjusted daily close (not dividend-adjusted close), so historical levels remain comparable without dividend-driven retroactive rescaling. If Yahoo reports a new split, that stock's full history and pattern windows are refreshed before recalculating the dashboard. The constituent list is the S&P Dow Jones Indices list mirrored by Wikipedia.
+
+## Usage
+
+```text
+cargo run --release -- --init
+cargo run --release -- --update
+cargo run --release -- --train
+cargo run --release -- --build-site
+```
+
+Running without an action performs initialization if needed, updates prices, refreshes forecasts, and writes the dashboard to `<data-dir>/site/`. `--update` performs the same daily refresh. `--train` updates available data and explicitly retrains the network. The network is also retrained automatically when at least 30 calendar days have elapsed between its training date and the latest stored session.
+
+The provider response determines the available trading sessions, so weekends and NYSE holidays are skipped without a manually maintained holiday table. Yahoo Finance and Wikipedia are public third-party sources and may change or rate-limit requests; failures are reported and do not silently create partial constituent lists.
+
+## Scheduling
+
+Schedule the executable daily at approximately **3:30 PM America/New_York**, Monday through Friday; the ingestion step stores only sessions that the provider has published, naturally skipping holidays. For example, on a server with `cron` and a correctly configured timezone:
+
+```cron
+30 15 * * 1-5 /path/to/pimp-my-stock --update
+```
+
+On Windows, create a Task Scheduler task for weekdays at 3:30 PM Eastern and run `pimp-my-stock.exe --update`. Ensure the host observes Eastern time across daylight-saving changes. The executable can also be run manually with any of the flags above.
+
+## Forecasting notes
+
+Linear and quadratic regressions fit the latest 21 closes and evaluate five trading sessions beyond the final observed point. Historical matching compares normalized 21-session windows by L1 distance and averages the ten nearest known targets. The neural network has 21 inputs, two tanh hidden layers, and one linear output; weights are stored in SQLite. Its training uses an earlier chronological portion of the available samples, with error metrics evaluated only on later holdout dates. Forecast errors are absolute price errors and therefore are not directly comparable across stocks with different price levels.
+
+These are heuristic projections, not investment advice.

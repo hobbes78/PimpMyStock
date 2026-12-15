@@ -1,0 +1,18 @@
+[package]
+name = "pimp-my-stock"
+version = "0.1.0"
+edition = "2024"
+description = "Daily S&P 500 forecasting dashboard and static site generator"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+rand = "0.9"
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
