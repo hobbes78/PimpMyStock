@@ -28,8 +28,8 @@ struct ChartEvents {
 
 #[derive(Debug, Deserialize)]
 struct SplitEvent {
-    numerator: i64,
-    denominator: i64,
+    numerator: f64,
+    denominator: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,7 +243,7 @@ fn fetch_prices(
         .is_some_and(|splits| {
             splits
                 .values()
-                .any(|split| split.numerator > 0 && split.denominator > 0)
+                .any(|split| split.numerator > 0.0 && split.denominator > 0.0)
         });
     let timestamps = result.timestamp.unwrap_or_default();
     let Some(quote) = result.indicators.quote.first() else {
@@ -291,6 +291,11 @@ mod tests {
                                 "numerator": 4,
                                 "denominator": 1,
                                 "splitRatio": "4:1"
+                            },
+                            "1735689601": {
+                                "numerator": 1398.0,
+                                "denominator": 1000.0,
+                                "splitRatio": "1398:1000"
                             }
                         }}
                     }],
@@ -299,7 +304,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let event = response
+        let splits = response
             .chart
             .result
             .unwrap()
@@ -309,9 +314,13 @@ mod tests {
             .events
             .unwrap()
             .splits
-            .unwrap()
-            .remove("1735689600")
             .unwrap();
-        assert_eq!((event.numerator, event.denominator), (4, 1));
+        let event = &splits["1735689600"];
+        assert_eq!((event.numerator, event.denominator), (4.0, 1.0));
+        let fractional_event = &splits["1735689601"];
+        assert_eq!(
+            (fractional_event.numerator, fractional_event.denominator),
+            (1398.0, 1000.0)
+        );
     }
 }
