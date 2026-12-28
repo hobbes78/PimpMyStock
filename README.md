@@ -32,7 +32,7 @@ cargo run --release -- --train
 cargo run --release -- --build-site
 ```
 
-Running without an action performs initialization if needed, updates prices, refreshes forecasts, and writes the dashboard to `<data-dir>/site/`. `--update` performs the same daily refresh. `--train` updates available data and explicitly retrains the network. The network is also retrained automatically when at least 30 calendar days have elapsed between its training date and the latest stored session.
+Running without an action performs initialization if needed, updates prices, refreshes forecasts, and writes the dashboard to `<data-dir>/site/`. `--update` performs the same daily refresh. `--train` updates available data and explicitly retrains the network. The network is also retrained automatically when no error metrics are stored or when at least 30 calendar days have elapsed between its training date and the latest stored session.
 
 The provider response determines the available trading sessions, so weekends and NYSE holidays are skipped without a manually maintained holiday table. Yahoo Finance and Wikipedia are public third-party sources and may change or rate-limit requests; failures are reported and do not silently create partial constituent lists.
 
@@ -48,6 +48,6 @@ On Windows, create a Task Scheduler task for weekdays at 3:30 PM Eastern and run
 
 ## Forecasting notes
 
-Linear and quadratic regressions fit the latest 21 closes and evaluate five trading sessions beyond the final observed point. Historical matching compares normalized 21-session windows by L1 distance and averages the ten nearest known targets. The neural network has 21 inputs, two tanh hidden layers, and one linear output; weights are stored in SQLite. Its training uses an earlier chronological portion of the available samples, with error metrics evaluated only on later holdout dates. Forecast errors are absolute price errors and therefore are not directly comparable across stocks with different price levels.
+Linear and quadratic regressions fit the latest 21 closes and evaluate five trading sessions beyond the final observed point. Historical matching compares normalized 21-session windows by L1 distance and averages the ten nearest known targets. The neural network has 21 inputs, two tanh hidden layers, and one linear output; weights are stored in SQLite. Its training uses an earlier chronological portion of the available samples, with error metrics evaluated only on later holdout dates. Forecast errors are the absolute difference, in percentage points, between a method's projected and the actual five-session percentage change, both measured from the last close of the 21-session window, so errors are comparable across stocks with different price levels.
 
 These are heuristic projections, not investment advice.

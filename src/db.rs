@@ -24,6 +24,7 @@ pub struct Forecast {
     pub projected_price: f64,
 }
 
+/// Absolute errors in percentage points of five-session price change.
 #[derive(Debug, Clone)]
 pub struct ErrorMetric {
     pub method: String,
@@ -84,6 +85,11 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
             trained_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );",
     )?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 1 {
+        // Version 0 stored metrics as dollar errors.
+        conn.execute_batch("DELETE FROM error_metrics; PRAGMA user_version = 1;")?;
+    }
     Ok(())
 }
 
@@ -366,5 +372,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prices(&conn, "TEST").unwrap()[0].close, 10.0);
+    }
+
+    #[test]
+    fn schema_upgrade_clears_only_legacy_dollar_metrics() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        let metric = ErrorMetric {
+            method: "linear".into(),
+            mean_abs_error: 5.0,
+            stddev_abs_error: 1.0,
+            sample_count: 3,
+        };
+        store_metrics(&conn, &[metric]).unwrap();
+        create_schema(&conn).unwrap();
+        assert_eq!(metrics(&conn).unwrap().len(), 1);
+
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        create_schema(&conn).unwrap();
+        assert!(metrics(&conn).unwrap().is_empty());
     }
 }

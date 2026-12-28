@@ -1,4 +1,5 @@
 use crate::db::{self, ErrorMetric, Forecast};
+use crate::forecast::percent_change;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
@@ -45,13 +46,17 @@ pub fn build(conn: &Connection, output_dir: &Path) -> Result<()> {
         };
         let record = forecasts.iter().find(|row| row.ticker == *ticker).unwrap();
         body.push_str(&format!(
-            "<tr class=\"{classes}\"><td>{}</td><td>{}</td><td>${current:.2}</td>",
+            "<tr class=\"{classes}\"><td>{}</td><td>{}</td>",
             escape_html(ticker),
             escape_html(&record.name)
         ));
+        body.push_str(&format!("<td data-value=\"{current}\">${current:.2}</td>"));
         for method in METHODS {
             match data.get(method) {
-                Some(price) => body.push_str(&format!("<td>${price:.2}</td>")),
+                Some(price) => {
+                    let change = percent_change(*current, *price);
+                    body.push_str(&format!("<td data-value=\"{change}\">{change:+.2}%</td>"));
+                }
                 None => body.push_str("<td>—</td>"),
             }
         }
@@ -145,7 +150,7 @@ fn render_metrics(metrics: &[ErrorMetric]) -> String {
         .iter()
         .map(|metric| {
             format!(
-                "<tr><td>{}</td><td>${:.2}</td><td>${:.2}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{:.2} pp</td><td>{:.2} pp</td><td>{}</td></tr>",
                 escape_html(&metric.method),
                 metric.mean_abs_error,
                 metric.stddev_abs_error,
@@ -223,6 +228,10 @@ mod tests {
         build(&conn, &output).unwrap();
         let html = std::fs::read_to_string(output.join("index.html")).unwrap();
         assert!(html.contains("pick-all"));
+        assert!(html.contains("<td data-value=\"100\">$100.00</td>"));
+        assert!(html.contains("<td data-value=\"10\">+10.00%</td>"));
+        assert!(!html.contains("$110.00"));
+        assert!(html.contains("<td>1.00 pp</td><td>0.50 pp</td>"));
         assert!(html.contains("Test Company"));
         assert!(html.contains("2025-01-02"));
         assert!(!html.contains("{{stocks}}"));

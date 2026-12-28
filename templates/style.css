@@ -26,6 +26,9 @@ section { margin-bottom: 1.25rem; }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 th, td { padding: .7rem .75rem; text-align: left; border-bottom: 1px solid #e8edf3; white-space: nowrap; }
 th { color: #536176; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+.sortable th button { padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+.sortable th[aria-sort="ascending"] button::after { content: " \25B2"; }
+.sortable th[aria-sort="descending"] button::after { content: " \25BC"; }
 tbody tr:hover { background: #f5f8fc; }
 tr.pick-all { background: #e8f7f1; }
 tr.pick-accurate { box-shadow: inset 4px 0 #3978d4; }

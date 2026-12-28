@@ -220,7 +220,7 @@ fn refresh_patterns_with_progress(
 }
 
 pub fn model_needs_training(conn: &Connection) -> Result<bool> {
-    if db::load_model::<Network>(conn)?.is_none() {
+    if db::load_model::<Network>(conn)?.is_none() || db::metrics(conn)?.is_empty() {
         return Ok(true);
     }
     let Some(training_date) = db::model_training_date(conn)? else {
@@ -495,7 +495,9 @@ fn calculate_metrics(
                 .collect();
             let max_val = values.iter().copied().fold(f64::MIN, f64::max);
             let normalized: Vec<f64> = values.iter().map(|value| value / max_val).collect();
+            let last_close = values[WINDOW - 1];
             let target = prices[start + WINDOW + AHEAD - 1].close;
+            let actual_change = percent_change(last_close, target);
             let known_through = start + WINDOW - 1;
             let pattern = historical_pattern_at(prices, start, known_through);
             let predictions = [
@@ -506,7 +508,8 @@ fn calculate_metrics(
             ];
             for (index, prediction) in predictions.into_iter().enumerate() {
                 if prediction.is_finite() && prediction > 0.0 {
-                    errors[index].push((prediction - target).abs());
+                    let projected_change = percent_change(last_close, prediction);
+                    errors[index].push((projected_change - actual_change).abs());
                 }
             }
         }
@@ -518,6 +521,10 @@ fn calculate_metrics(
         .collect();
     db::store_metrics(conn, &metrics)?;
     Ok(())
+}
+
+pub fn percent_change(from: f64, to: f64) -> f64 {
+    (to - from) / from * 100.0
 }
 
 fn historical_pattern_at(prices: &[Price], start: usize, known_through: usize) -> Option<f64> {
@@ -681,5 +688,36 @@ mod tests {
         }
         let after = historical_pattern_at(&prices, 30, 50).unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn metrics_compare_percentage_changes_from_the_last_window_close() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::create_schema(&conn).unwrap();
+        let series: Vec<(String, Vec<Price>)> = [("LOW", 1.0), ("HIGH", 10.0)]
+            .into_iter()
+            .map(|(ticker, scale)| {
+                let prices: Vec<Price> = (0..WINDOW)
+                    .map(|index| 10.0 + 0.5 * index as f64)
+                    .chain([25.0; AHEAD])
+                    .enumerate()
+                    .map(|(index, close)| Price {
+                        date: format!("2025-02-{:02}", index + 1),
+                        close: scale * close,
+                    })
+                    .collect();
+                (ticker.to_owned(), prices)
+            })
+            .collect();
+        calculate_metrics(&conn, &series, &Network::new(), "2025-01-31").unwrap();
+        let linear = db::metrics(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|metric| metric.method == LINEAR)
+            .unwrap();
+        // Each stock projects +12.5% from its last window close but rises 25%.
+        assert!((linear.mean_abs_error - 12.5).abs() < 1e-9);
+        assert!(linear.stddev_abs_error < 1e-9);
+        assert_eq!(linear.sample_count, 2);
     }
 }

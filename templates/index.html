@@ -29,7 +29,7 @@
     </section>
     <section>
       <h2>Historical forecast error</h2>
-      <p class="muted">Walk-forward holdout; mean and standard deviation of absolute error.</p>
+      <p class="muted">Walk-forward holdout; mean and standard deviation of the absolute gap between projected and actual five-session % change from each window's last close, in percentage points (pp).</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Method</th><th>Mean absolute error</th><th>Std. deviation</th><th>Samples</th></tr></thead>
@@ -39,10 +39,11 @@
     </section>
     <section>
       <h2>Five-session projections</h2>
+      <p class="muted">Projected change from each stock's latest close. Select a column header to sort.</p>
       <div class="table-wrap">
-        <table>
+        <table class="sortable">
           <thead>
-            <tr><th>Ticker</th><th>Company</th><th>Latest close</th><th>Linear</th><th>Quadratic</th><th>Pattern</th><th>Neural</th></tr>
+            <tr><th aria-sort="ascending">Ticker</th><th>Company</th><th>Latest close</th><th>Linear</th><th>Quadratic</th><th>Pattern</th><th>Neural</th></tr>
           </thead>
           <tbody>{{stocks}}</tbody>
         </table>
@@ -50,5 +51,39 @@
     </section>
     <p class="disclaimer">For informational and educational use only. Forecasts are estimates, not investment advice or guarantees of future performance.</p>
   </main>
+  <script>
+    document.querySelectorAll('table.sortable').forEach((table) => {
+      const headers = Array.from(table.tHead.rows[0].cells);
+      headers.forEach((header, column) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.append(...header.childNodes);
+        header.append(button);
+        button.addEventListener('click', () => {
+          const ascending = header.getAttribute('aria-sort') !== 'ascending';
+          headers.forEach((other) => other.removeAttribute('aria-sort'));
+          header.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+          const body = table.tBodies[0];
+          const rows = Array.from(body.rows);
+          const numeric = rows.some((row) => 'value' in row.cells[column].dataset);
+          const key = (row) => {
+            const cell = row.cells[column];
+            return numeric ? parseFloat(cell.dataset.value) : cell.textContent.trim();
+          };
+          rows.sort((a, b) => {
+            const left = key(a);
+            const right = key(b);
+            if (Number.isNaN(left) || Number.isNaN(right)) {
+              // Missing projections stay last in either direction.
+              return Number.isNaN(left) - Number.isNaN(right);
+            }
+            const order = numeric ? left - right : left.localeCompare(right);
+            return ascending ? order : -order;
+          });
+          body.append(...rows);
+        });
+      });
+    });
+  </script>
 </body>
 </html>
