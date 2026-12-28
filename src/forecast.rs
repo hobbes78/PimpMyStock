@@ -6,6 +6,8 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 const WINDOW: usize = 21;
 const AHEAD: usize = 5;
@@ -152,14 +154,48 @@ struct Example {
 }
 
 pub fn refresh_patterns(conn: &Connection) -> Result<()> {
-    for stock in db::stocks(conn)? {
+    refresh_patterns_with_progress(
+        conn,
+        Duration::from_secs(10),
+        Instant::now(),
+        &mut io::stdout().lock(),
+    )
+}
+
+fn refresh_patterns_with_progress(
+    conn: &Connection,
+    interval: Duration,
+    mut last_report: Instant,
+    output: &mut impl Write,
+) -> Result<()> {
+    let stocks = db::stocks(conn)?;
+    let mut processed_windows = 0usize;
+    for (index, stock) in stocks.iter().enumerate() {
+        let mut report = |processed_windows| -> Result<()> {
+            if last_report.elapsed() >= interval {
+                writeln!(
+                    output,
+                    "Refreshing patterns: stock {}/{} ({}), {} windows processed",
+                    index + 1,
+                    stocks.len(),
+                    stock.ticker,
+                    processed_windows
+                )?;
+                output.flush()?;
+                last_report = Instant::now();
+            }
+            Ok(())
+        };
+        report(processed_windows)?;
         let prices = db::prices(conn, &stock.ticker)?;
+        report(processed_windows)?;
         if prices.len() < WINDOW + AHEAD {
             continue;
         }
         let next_start = db::latest_pattern_start(conn, &stock.ticker)?
             .and_then(|date| prices.iter().position(|price| price.date == date))
             .map_or(0, |index| index + 1);
+        report(processed_windows)?;
         for start in next_start..=prices.len() - WINDOW - AHEAD {
             let window = &prices[start..start + WINDOW];
             let max_val = window
@@ -176,6 +212,8 @@ pub fn refresh_patterns(conn: &Connection) -> Result<()> {
                 &normalized,
                 target_norm,
             )?;
+            processed_windows += 1;
+            report(processed_windows)?;
         }
     }
     Ok(())
@@ -542,6 +580,59 @@ fn summarize_errors(method: &str, errors: &[f64]) -> Option<ErrorMetric> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_progress_reports_at_interval_and_during_window_processing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::create_schema(&conn).unwrap();
+        db::replace_stocks(
+            &conn,
+            &[db::Stock {
+                ticker: "TEST".into(),
+                name: "Test".into(),
+                sector: String::new(),
+            }],
+        )
+        .unwrap();
+        let prices: Vec<_> = (0..WINDOW + AHEAD + 1)
+            .map(|index| Price {
+                date: format!("{index:04}"),
+                close: 100.0 + index as f64,
+            })
+            .collect();
+        db::insert_prices(&mut conn, "TEST", &prices).unwrap();
+
+        let mut output = Vec::new();
+        refresh_patterns_with_progress(&conn, Duration::ZERO, Instant::now(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("stock 1/1 (TEST), 1 windows processed"));
+        assert!(text.contains("stock 1/1 (TEST), 2 windows processed"));
+        assert_eq!(db::patterns(&conn, "TEST").unwrap().len(), 2);
+
+        let mut output = Vec::new();
+        refresh_patterns_with_progress(
+            &conn,
+            Duration::from_secs(10),
+            Instant::now() - Duration::from_secs(5),
+            &mut output,
+        )
+        .unwrap();
+        assert!(output.is_empty());
+
+        refresh_patterns_with_progress(
+            &conn,
+            Duration::from_secs(10),
+            Instant::now() - Duration::from_secs(10),
+            &mut output,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("stock 1/1 (TEST), 0 windows processed")
+        );
+        assert_eq!(db::patterns(&conn, "TEST").unwrap().len(), 2);
+    }
 
     #[test]
     fn regression_methods_project_constant_series_without_drift() {
