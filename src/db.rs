@@ -49,9 +49,9 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
         // Older metrics are in dollars or lack hit rates, pick returns and the baseline.
         conn.execute_batch("DROP TABLE IF EXISTS error_metrics; PRAGMA user_version = 2;")?;
     }
-    if version < 3 {
-        // Version 2 stored a single network in a one-row table.
-        conn.execute_batch("DROP TABLE IF EXISTS model_weights; PRAGMA user_version = 3;")?;
+    if version < 4 {
+        // Older versions stored one network per database or trained on squared error.
+        conn.execute_batch("DROP TABLE IF EXISTS model_weights; PRAGMA user_version = 4;")?;
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS stocks (
@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_upgrade_stores_networks_by_method() {
+    fn schema_upgrades_drop_older_networks() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE model_weights (
@@ -448,11 +448,16 @@ mod tests {
 
         save_model(&conn, "neural", &[1.0], "2024-01-02").unwrap();
         save_model(&conn, "neural (returns)", &[2.0], "2024-01-03").unwrap();
+        create_schema(&conn).unwrap();
         let (weights, trained_until) = load_model::<Vec<f64>>(&conn, "neural (returns)")
             .unwrap()
             .unwrap();
         assert_eq!(weights, [2.0]);
         assert_eq!(trained_until, "2024-01-03");
         assert!(model_training_date(&conn).unwrap().is_some());
+
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        create_schema(&conn).unwrap();
+        assert!(load_model::<Vec<f64>>(&conn, "neural").unwrap().is_none());
     }
 }

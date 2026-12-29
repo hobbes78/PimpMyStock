@@ -166,7 +166,8 @@ impl Network {
                 .zip(&self.output_hidden)
                 .map(|(activation, weight)| activation * weight)
                 .sum::<f64>();
-        let output_delta = 2.0 * (prediction - target);
+        // Gradient of absolute error: the sign of the miss, not its size.
+        let output_delta = (prediction - target).signum();
         let second_delta: Vec<f64> = second
             .iter()
             .zip(&self.output_hidden)
@@ -329,22 +330,7 @@ pub fn train_model(conn: &Connection) -> Result<()> {
     }
     let mut networks = Vec::new();
     for (method, encoding) in NETWORKS {
-        let mut examples: Vec<(Vec<f64>, f64)> = windows
-            .iter()
-            .map(|window| {
-                let closes: Vec<f64> = window[..WINDOW].iter().map(|price| price.close).collect();
-                let target = encoding.target(&closes, window[span - 1].close);
-                (encoding.input(&closes), target)
-            })
-            .collect();
-        let mut network = Network::new(encoding);
-        let mut rng = StdRng::seed_from_u64(0x4e455552414c);
-        for _ in 0..8 {
-            examples.shuffle(&mut rng);
-            for (input, target) in &examples {
-                network.train_one(input, *target, 0.002);
-            }
-        }
+        let network = train_network(encoding, &windows);
         db::save_model(conn, method, &network, cutoff)?;
         networks.push((method, network));
     }
@@ -421,6 +407,30 @@ fn load_series(conn: &Connection) -> Result<Vec<(String, Vec<Price>)>> {
         .into_iter()
         .map(|stock| Ok((stock.ticker.clone(), db::prices(conn, &stock.ticker)?)))
         .collect()
+}
+
+fn train_network(encoding: Encoding, windows: &[&[Price]]) -> Network {
+    let span = WINDOW + AHEAD;
+    let mut examples: Vec<(Vec<f64>, f64)> = windows
+        .iter()
+        .map(|window| {
+            let closes: Vec<f64> = window[..WINDOW].iter().map(|price| price.close).collect();
+            let target = encoding.target(&closes, window[span - 1].close);
+            (encoding.input(&closes), target)
+        })
+        .collect();
+    let mut network = Network::new(encoding);
+    let mut rng = StdRng::seed_from_u64(0x4e455552414c);
+    let mut learning_rate = 0.002;
+    for _ in 0..8 {
+        examples.shuffle(&mut rng);
+        for (input, target) in &examples {
+            network.train_one(input, *target, learning_rate);
+        }
+        // Sign-sized steps don't shrink near the target, so the rate must decay to settle.
+        learning_rate /= 2.0;
+    }
+    network
 }
 
 fn linear_forecast(values: &[f64]) -> f64 {
@@ -915,5 +925,27 @@ mod tests {
         assert!(forecasts.iter().any(|row| row.method == NEURAL_RETURNS));
         let metrics = db::metrics(&conn).unwrap();
         assert!(metrics.iter().any(|row| row.method == NEURAL_RETURNS));
+    }
+
+    #[test]
+    fn absolute_error_training_tracks_the_median_not_the_mean() {
+        // Five-session moves of 0%, +1%, +1%, +2% and +100%: median +1%, mean about +21%.
+        let windows: Vec<Vec<Price>> = [100.0, 101.0, 101.0, 102.0, 200.0]
+            .repeat(100)
+            .into_iter()
+            .map(|future| {
+                [100.0; WINDOW]
+                    .into_iter()
+                    .chain([future; AHEAD])
+                    .map(|close| Price {
+                        date: String::new(),
+                        close,
+                    })
+                    .collect()
+            })
+            .collect();
+        let windows: Vec<&[Price]> = windows.iter().map(Vec::as_slice).collect();
+        let network = train_network(Encoding::DailyReturns, &windows);
+        assert!((network.forecast(&[100.0; WINDOW]) - 101.0).abs() < 0.5);
     }
 }
