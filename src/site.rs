@@ -1,5 +1,5 @@
 use crate::db::{self, ErrorMetric, Forecast};
-use crate::forecast::percent_change;
+use crate::forecast::{self, percent_change};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
@@ -7,7 +7,14 @@ use std::path::Path;
 
 const TEMPLATE: &str = include_str!("../templates/index.html");
 const STYLESHEET: &str = include_str!("../templates/style.css");
-const METHODS: [&str; 4] = ["linear", "quadratic", "pattern", "neural"];
+/// Projection-table column order, matching the template header.
+const METHODS: [&str; 5] = [
+    forecast::LINEAR,
+    forecast::QUADRATIC,
+    forecast::PATTERN,
+    forecast::NEURAL,
+    forecast::NEURAL_RETURNS,
+];
 
 pub fn build(conn: &Connection, output_dir: &Path) -> Result<()> {
     let forecasts = db::forecasts(conn)?;

@@ -49,6 +49,10 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
         // Older metrics are in dollars or lack hit rates, pick returns and the baseline.
         conn.execute_batch("DROP TABLE IF EXISTS error_metrics; PRAGMA user_version = 2;")?;
     }
+    if version < 3 {
+        // Version 2 stored a single network in a one-row table.
+        conn.execute_batch("DROP TABLE IF EXISTS model_weights; PRAGMA user_version = 3;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS stocks (
             ticker TEXT PRIMARY KEY,
@@ -88,7 +92,7 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
             computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS model_weights (
-            id INTEGER PRIMARY KEY CHECK(id = 1),
+            method TEXT PRIMARY KEY,
             weights_json TEXT NOT NULL,
             trained_until TEXT NOT NULL,
             trained_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -325,20 +329,28 @@ pub fn metrics(conn: &Connection) -> Result<Vec<ErrorMetric>> {
         .map_err(Into::into)
 }
 
-pub fn save_model<T: Serialize>(conn: &Connection, model: &T, trained_until: &str) -> Result<()> {
+pub fn save_model<T: Serialize>(
+    conn: &Connection,
+    method: &str,
+    model: &T,
+    trained_until: &str,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO model_weights(id, weights_json, trained_until) VALUES(1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET weights_json=excluded.weights_json,
+        "INSERT INTO model_weights(method, weights_json, trained_until) VALUES(?1, ?2, ?3)
+         ON CONFLICT(method) DO UPDATE SET weights_json=excluded.weights_json,
            trained_until=excluded.trained_until, trained_at=CURRENT_TIMESTAMP",
-        params![serde_json::to_string(model)?, trained_until],
+        params![method, serde_json::to_string(model)?, trained_until],
     )?;
     Ok(())
 }
 
-pub fn load_model<T: for<'de> Deserialize<'de>>(conn: &Connection) -> Result<Option<(T, String)>> {
+pub fn load_model<T: for<'de> Deserialize<'de>>(
+    conn: &Connection,
+    method: &str,
+) -> Result<Option<(T, String)>> {
     let mut stmt =
-        conn.prepare("SELECT weights_json, trained_until FROM model_weights WHERE id=1")?;
-    let mut rows = stmt.query([])?;
+        conn.prepare("SELECT weights_json, trained_until FROM model_weights WHERE method=?1")?;
+    let mut rows = stmt.query([method])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -347,9 +359,10 @@ pub fn load_model<T: for<'de> Deserialize<'de>>(conn: &Connection) -> Result<Opt
     Ok(Some((serde_json::from_str(&json)?, date)))
 }
 
+/// Date of the oldest stored network's training run.
 pub fn model_training_date(conn: &Connection) -> Result<Option<String>> {
     Ok(conn.query_row(
-        "SELECT date(trained_at) FROM model_weights WHERE id=1",
+        "SELECT date(MIN(trained_at)) FROM model_weights",
         [],
         |row| row.get(0),
     )?)
@@ -415,5 +428,31 @@ mod tests {
         let stored = metrics(&conn).unwrap();
         assert_eq!(stored[0].hit_rate, Some(51.0));
         assert_eq!(stored[0].pick_return, None);
+    }
+
+    #[test]
+    fn schema_upgrade_stores_networks_by_method() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_weights (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                weights_json TEXT NOT NULL,
+                trained_until TEXT NOT NULL
+            );
+            INSERT INTO model_weights VALUES(1, '[1.0]', '2024-01-02');
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        create_schema(&conn).unwrap();
+        assert!(load_model::<Vec<f64>>(&conn, "neural").unwrap().is_none());
+
+        save_model(&conn, "neural", &[1.0], "2024-01-02").unwrap();
+        save_model(&conn, "neural (returns)", &[2.0], "2024-01-03").unwrap();
+        let (weights, trained_until) = load_model::<Vec<f64>>(&conn, "neural (returns)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(weights, [2.0]);
+        assert_eq!(trained_until, "2024-01-03");
+        assert!(model_training_date(&conn).unwrap().is_some());
     }
 }

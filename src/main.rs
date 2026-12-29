@@ -17,7 +17,7 @@ struct Args {
     /// Fetch prices not yet present in the database, then refresh forecasts and site.
     #[arg(long)]
     update: bool,
-    /// Train (or retrain) the neural network from stored historical windows.
+    /// Train (or retrain) the neural networks from stored historical windows.
     #[arg(long, conflicts_with = "build_site")]
     train: bool,
     /// Rebuild the static dashboard using the latest stored forecasts.

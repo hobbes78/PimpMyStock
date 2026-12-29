@@ -11,14 +11,68 @@ use std::time::{Duration, Instant};
 
 const WINDOW: usize = 21;
 const AHEAD: usize = 5;
-const LINEAR: &str = "linear";
-const QUADRATIC: &str = "quadratic";
-const PATTERN: &str = "pattern";
-const NEURAL: &str = "neural";
+pub const LINEAR: &str = "linear";
+pub const QUADRATIC: &str = "quadratic";
+pub const PATTERN: &str = "pattern";
+pub const NEURAL: &str = "neural";
+pub const NEURAL_RETURNS: &str = "neural (returns)";
 const NO_CHANGE: &str = "no change";
+const NETWORKS: [(&str, Encoding); 2] = [
+    (NEURAL, Encoding::PriceLevels),
+    (NEURAL_RETURNS, Encoding::DailyReturns),
+];
+
+/// How a network reads a window of closes and what it predicts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum Encoding {
+    PriceLevels,
+    /// Percent inputs and a fractional target keep magnitudes close to `PriceLevels`.
+    DailyReturns,
+}
+
+impl Encoding {
+    fn input_len(self) -> usize {
+        match self {
+            Self::PriceLevels => WINDOW,
+            Self::DailyReturns => WINDOW - 1,
+        }
+    }
+
+    fn input(self, closes: &[f64]) -> Vec<f64> {
+        match self {
+            Self::PriceLevels => {
+                let high = window_high(closes);
+                closes.iter().map(|close| close / high).collect()
+            }
+            Self::DailyReturns => closes
+                .windows(2)
+                .map(|pair| percent_change(pair[0], pair[1]))
+                .collect(),
+        }
+    }
+
+    fn target(self, closes: &[f64], future_close: f64) -> f64 {
+        match self {
+            Self::PriceLevels => future_close / window_high(closes),
+            Self::DailyReturns => future_close / closes[closes.len() - 1] - 1.0,
+        }
+    }
+
+    fn projected_price(self, closes: &[f64], output: f64) -> f64 {
+        match self {
+            Self::PriceLevels => output * window_high(closes),
+            Self::DailyReturns => closes[closes.len() - 1] * (1.0 + output),
+        }
+    }
+}
+
+fn window_high(closes: &[f64]) -> f64 {
+    closes.iter().copied().fold(f64::MIN, f64::max)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Network {
+    encoding: Encoding,
     input_hidden: Vec<Vec<f64>>,
     hidden_bias: Vec<f64>,
     hidden_output: Vec<Vec<f64>>,
@@ -28,11 +82,11 @@ struct Network {
 }
 
 impl Network {
-    fn new() -> Self {
+    fn new(encoding: Encoding) -> Self {
         let mut rng = StdRng::seed_from_u64(0x50534d53544f434b);
         let input_hidden = (0..16)
             .map(|_| {
-                (0..WINDOW)
+                (0..encoding.input_len())
                     .map(|_| rand::Rng::random_range(&mut rng, -0.15..0.15))
                     .collect()
             })
@@ -45,6 +99,7 @@ impl Network {
             })
             .collect();
         Self {
+            encoding,
             input_hidden,
             hidden_bias: vec![0.0; 16],
             hidden_output,
@@ -54,6 +109,11 @@ impl Network {
             output_hidden_bias: vec![0.0; 8],
             output_bias: 0.0,
         }
+    }
+
+    fn forecast(&self, closes: &[f64]) -> f64 {
+        let output = self.predict(&self.encoding.input(closes));
+        self.encoding.projected_price(closes, output)
     }
 
     fn predict(&self, input: &[f64]) -> f64 {
@@ -147,13 +207,6 @@ impl Network {
     }
 }
 
-#[derive(Clone)]
-struct Example {
-    date: String,
-    input: Vec<f64>,
-    target: f64,
-}
-
 pub fn refresh_patterns(conn: &Connection) -> Result<()> {
     refresh_patterns_with_progress(
         conn,
@@ -221,7 +274,12 @@ fn refresh_patterns_with_progress(
 }
 
 pub fn model_needs_training(conn: &Connection) -> Result<bool> {
-    if db::load_model::<Network>(conn)?.is_none() || db::metrics(conn)?.is_empty() {
+    for (method, _) in NETWORKS {
+        if db::load_model::<Network>(conn, method)?.is_none() {
+            return Ok(true);
+        }
+    }
+    if db::metrics(conn)?.is_empty() {
         return Ok(true);
     }
     let Some(training_date) = db::model_training_date(conn)? else {
@@ -255,43 +313,59 @@ pub fn train_model(conn: &Connection) -> Result<()> {
         .max(1)
         .min(sorted_dates.len() - 1);
     let cutoff = &sorted_dates[cutoff_index];
-    let mut examples = Vec::new();
-    for (_, prices) in &series {
-        examples.extend(
-            examples_for(prices)
-                .into_iter()
-                .filter(|example| example.date <= *cutoff),
-        );
-    }
-    if examples.len() < 20 {
+    let span = WINDOW + AHEAD;
+    let mut windows: Vec<&[Price]> = series
+        .iter()
+        .flat_map(|(_, prices)| prices.windows(span))
+        .filter(|window| window[span - 1].date <= *cutoff)
+        .collect();
+    if windows.len() < 20 {
         bail!("not enough historical training windows; at least 20 are required");
     }
-    examples.sort_by(|left, right| left.date.cmp(&right.date));
-    if examples.len() > 20_000 {
-        let stride = examples.len().div_ceil(20_000);
-        examples = examples.into_iter().step_by(stride).collect();
+    windows.sort_by(|left, right| left[span - 1].date.cmp(&right[span - 1].date));
+    if windows.len() > 20_000 {
+        let stride = windows.len().div_ceil(20_000);
+        windows = windows.into_iter().step_by(stride).collect();
     }
-    let mut model = Network::new();
-    let mut rng = StdRng::seed_from_u64(0x4e455552414c);
-    for _ in 0..8 {
-        examples.shuffle(&mut rng);
-        for example in &examples {
-            model.train_one(&example.input, example.target, 0.002);
+    let mut networks = Vec::new();
+    for (method, encoding) in NETWORKS {
+        let mut examples: Vec<(Vec<f64>, f64)> = windows
+            .iter()
+            .map(|window| {
+                let closes: Vec<f64> = window[..WINDOW].iter().map(|price| price.close).collect();
+                let target = encoding.target(&closes, window[span - 1].close);
+                (encoding.input(&closes), target)
+            })
+            .collect();
+        let mut network = Network::new(encoding);
+        let mut rng = StdRng::seed_from_u64(0x4e455552414c);
+        for _ in 0..8 {
+            examples.shuffle(&mut rng);
+            for (input, target) in &examples {
+                network.train_one(input, *target, 0.002);
+            }
         }
+        db::save_model(conn, method, &network, cutoff)?;
+        networks.push((method, network));
     }
-    db::save_model(conn, &model, cutoff)?;
-    calculate_metrics(conn, &series, &model, cutoff)?;
+    calculate_metrics(conn, &series, &networks, cutoff)?;
     println!(
-        "Trained neural network on {} historical windows through {cutoff}.",
-        examples.len()
+        "Trained {} neural networks on {} historical windows through {cutoff}.",
+        networks.len(),
+        windows.len()
     );
     Ok(())
 }
 
 pub fn calculate_and_store(conn: &Connection) -> Result<()> {
-    let model = db::load_model::<Network>(conn)?
-        .map(|(model, _)| model)
-        .context("neural network is not trained; run --train")?;
+    let networks = NETWORKS
+        .iter()
+        .map(|(method, _)| {
+            let (network, _) = db::load_model::<Network>(conn, method)?
+                .with_context(|| format!("{method} network is not trained; run --train"))?;
+            Ok((*method, network))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut forecasts = Vec::new();
     for stock in db::stocks(conn)? {
         let prices = db::prices(conn, &stock.ticker)?;
@@ -311,8 +385,13 @@ pub fn calculate_and_store(conn: &Connection) -> Result<()> {
                 PATTERN,
                 pattern_forecast(&normalized, max_val, &patterns).unwrap_or(f64::NAN),
             ),
-            (NEURAL, model.predict(&normalized) * max_val),
-        ];
+        ]
+        .into_iter()
+        .chain(
+            networks
+                .iter()
+                .map(|(method, network)| (*method, network.forecast(&values))),
+        );
         for (method, projected_price) in methods {
             if projected_price.is_finite() && projected_price > 0.0 {
                 forecasts.push(Forecast {
@@ -341,26 +420,6 @@ fn load_series(conn: &Connection) -> Result<Vec<(String, Vec<Price>)>> {
     db::stocks(conn)?
         .into_iter()
         .map(|stock| Ok((stock.ticker.clone(), db::prices(conn, &stock.ticker)?)))
-        .collect()
-}
-
-fn examples_for(prices: &[Price]) -> Vec<Example> {
-    if prices.len() < WINDOW + AHEAD {
-        return Vec::new();
-    }
-    (0..=prices.len() - WINDOW - AHEAD)
-        .map(|start| {
-            let window = &prices[start..start + WINDOW];
-            let max_val = window
-                .iter()
-                .map(|price| price.close)
-                .fold(f64::MIN, f64::max);
-            Example {
-                date: prices[start + WINDOW + AHEAD - 1].date.clone(),
-                input: window.iter().map(|price| price.close / max_val).collect(),
-                target: prices[start + WINDOW + AHEAD - 1].close / max_val,
-            }
-        })
         .collect()
 }
 
@@ -473,10 +532,13 @@ fn pattern_forecast(normalized: &[f64], max_val: f64, patterns: &[(Vec<f64>, f64
 fn calculate_metrics(
     conn: &Connection,
     series: &[(String, Vec<Price>)],
-    model: &Network,
+    networks: &[(&str, Network)],
     cutoff: &str,
 ) -> Result<()> {
-    let methods = [LINEAR, QUADRATIC, PATTERN, NEURAL];
+    let methods: Vec<&str> = [LINEAR, QUADRATIC, PATTERN]
+        .into_iter()
+        .chain(networks.iter().map(|(method, _)| *method))
+        .collect();
     let mut samples: Vec<Vec<(f64, f64)>> = methods.iter().map(|_| Vec::new()).collect();
     let mut actual_changes = Vec::new();
     for (_, prices) in series {
@@ -495,8 +557,6 @@ fn calculate_metrics(
                 .iter()
                 .map(|price| price.close)
                 .collect();
-            let max_val = values.iter().copied().fold(f64::MIN, f64::max);
-            let normalized: Vec<f64> = values.iter().map(|value| value / max_val).collect();
             let last_close = values[WINDOW - 1];
             let target = prices[start + WINDOW + AHEAD - 1].close;
             let actual_change = percent_change(last_close, target);
@@ -507,9 +567,14 @@ fn calculate_metrics(
                 linear_forecast(&values),
                 quadratic_forecast(&values),
                 pattern.unwrap_or(f64::NAN),
-                model.predict(&normalized) * max_val,
-            ];
-            for (index, prediction) in predictions.into_iter().enumerate() {
+            ]
+            .into_iter()
+            .chain(
+                networks
+                    .iter()
+                    .map(|(_, network)| network.forecast(&values)),
+            );
+            for (index, prediction) in predictions.enumerate() {
                 if prediction.is_finite() && prediction > 0.0 {
                     let projected_change = percent_change(last_close, prediction);
                     samples[index].push((projected_change, actual_change));
@@ -701,10 +766,32 @@ mod tests {
     }
 
     #[test]
-    fn network_output_has_finite_value() {
-        let model = Network::new();
-        let prediction = model.predict(&[1.0; WINDOW]);
-        assert!(prediction.is_finite());
+    fn networks_forecast_finite_prices() {
+        for (_, encoding) in NETWORKS {
+            let price = Network::new(encoding).forecast(&[100.0; WINDOW]);
+            assert!(price.is_finite());
+        }
+    }
+
+    #[test]
+    fn encodings_decode_their_own_targets() {
+        let closes: Vec<f64> = (0..WINDOW)
+            .map(|index| 50.0 + (index as f64 * 0.9).sin() * 4.0)
+            .collect();
+        for (_, encoding) in NETWORKS {
+            assert_eq!(encoding.input(&closes).len(), encoding.input_len());
+            let target = encoding.target(&closes, 57.5);
+            assert!((encoding.projected_price(&closes, target) - 57.5).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn daily_returns_encoding_uses_percent_inputs_and_fractional_target() {
+        let closes = [100.0, 110.0, 99.0];
+        let input = Encoding::DailyReturns.input(&closes);
+        assert!((input[0] - 10.0).abs() < 1e-9);
+        assert!((input[1] + 10.0).abs() < 1e-9);
+        assert!((Encoding::DailyReturns.target(&closes, 108.9) - 0.1).abs() < 1e-9);
     }
 
     #[test]
@@ -742,7 +829,8 @@ mod tests {
                 (ticker.to_owned(), prices)
             })
             .collect();
-        calculate_metrics(&conn, &series, &Network::new(), "2025-01-31").unwrap();
+        let networks = NETWORKS.map(|(method, encoding)| (method, Network::new(encoding)));
+        calculate_metrics(&conn, &series, &networks, "2025-01-31").unwrap();
         let linear = db::metrics(&conn)
             .unwrap()
             .into_iter()
@@ -777,7 +865,8 @@ mod tests {
             (ticker.to_owned(), prices)
         })
         .collect();
-        calculate_metrics(&conn, &series, &Network::new(), "2025-01-31").unwrap();
+        let networks = NETWORKS.map(|(method, encoding)| (method, Network::new(encoding)));
+        calculate_metrics(&conn, &series, &networks, "2025-01-31").unwrap();
         let metrics = db::metrics(&conn).unwrap();
         let linear = metrics
             .iter()
@@ -795,5 +884,36 @@ mod tests {
         assert!(baseline.hit_rate.is_none());
         assert!((baseline.pick_return.unwrap() - 25.0 / 3.0).abs() < 1e-9);
         assert_eq!(baseline.sample_count, 3);
+    }
+
+    #[test]
+    fn training_stores_both_networks_and_their_forecasts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::create_schema(&conn).unwrap();
+        db::replace_stocks(
+            &conn,
+            &[db::Stock {
+                ticker: "TEST".into(),
+                name: "Test".into(),
+                sector: String::new(),
+            }],
+        )
+        .unwrap();
+        let first_day = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let prices: Vec<Price> = (0..60)
+            .map(|index| Price {
+                date: (first_day + chrono::Days::new(index)).to_string(),
+                close: 100.0 + (index as f64 * 0.3).sin() * 5.0 + index as f64 * 0.2,
+            })
+            .collect();
+        db::insert_prices(&mut conn, "TEST", &prices).unwrap();
+
+        train_model(&conn).unwrap();
+        calculate_and_store(&conn).unwrap();
+        assert!(!model_needs_training(&conn).unwrap());
+        let forecasts = db::forecasts(&conn).unwrap();
+        assert!(forecasts.iter().any(|row| row.method == NEURAL_RETURNS));
+        let metrics = db::metrics(&conn).unwrap();
+        assert!(metrics.iter().any(|row| row.method == NEURAL_RETURNS));
     }
 }
