@@ -15,6 +15,7 @@ const LINEAR: &str = "linear";
 const QUADRATIC: &str = "quadratic";
 const PATTERN: &str = "pattern";
 const NEURAL: &str = "neural";
+const NO_CHANGE: &str = "no change";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Network {
@@ -476,7 +477,8 @@ fn calculate_metrics(
     cutoff: &str,
 ) -> Result<()> {
     let methods = [LINEAR, QUADRATIC, PATTERN, NEURAL];
-    let mut errors: Vec<Vec<f64>> = methods.iter().map(|_| Vec::new()).collect();
+    let mut samples: Vec<Vec<(f64, f64)>> = methods.iter().map(|_| Vec::new()).collect();
+    let mut actual_changes = Vec::new();
     for (_, prices) in series {
         if prices.len() < WINDOW + AHEAD {
             continue;
@@ -498,6 +500,7 @@ fn calculate_metrics(
             let last_close = values[WINDOW - 1];
             let target = prices[start + WINDOW + AHEAD - 1].close;
             let actual_change = percent_change(last_close, target);
+            actual_changes.push(actual_change);
             let known_through = start + WINDOW - 1;
             let pattern = historical_pattern_at(prices, start, known_through);
             let predictions = [
@@ -509,16 +512,27 @@ fn calculate_metrics(
             for (index, prediction) in predictions.into_iter().enumerate() {
                 if prediction.is_finite() && prediction > 0.0 {
                     let projected_change = percent_change(last_close, prediction);
-                    errors[index].push((projected_change - actual_change).abs());
+                    samples[index].push((projected_change, actual_change));
                 }
             }
         }
     }
-    let metrics: Vec<ErrorMetric> = methods
-        .iter()
-        .enumerate()
-        .filter_map(|(index, method)| summarize_errors(method, &errors[index]))
-        .collect();
+    let mut metrics = Vec::new();
+    let no_change: Vec<(f64, f64)> = actual_changes.iter().map(|&actual| (0.0, actual)).collect();
+    if let Some(baseline) = summarize_backtest(NO_CHANGE, &no_change) {
+        // No change never projects a rise, so its pick return is the all-sample average.
+        metrics.push(ErrorMetric {
+            hit_rate: None,
+            pick_return: average(&actual_changes),
+            ..baseline
+        });
+    }
+    metrics.extend(
+        methods
+            .iter()
+            .zip(&samples)
+            .filter_map(|(method, method_samples)| summarize_backtest(method, method_samples)),
+    );
     db::store_metrics(conn, &metrics)?;
     Ok(())
 }
@@ -566,22 +580,41 @@ fn historical_pattern_at(prices: &[Price], start: usize, known_through: usize) -
     })
 }
 
-fn summarize_errors(method: &str, errors: &[f64]) -> Option<ErrorMetric> {
-    if errors.is_empty() {
-        return None;
-    }
-    let mean = errors.iter().sum::<f64>() / errors.len() as f64;
+fn summarize_backtest(method: &str, samples: &[(f64, f64)]) -> Option<ErrorMetric> {
+    let errors: Vec<f64> = samples
+        .iter()
+        .map(|(projected, actual)| (projected - actual).abs())
+        .collect();
+    let mean = average(&errors)?;
     let variance = errors
         .iter()
         .map(|error| (error - mean).powi(2))
         .sum::<f64>()
         / errors.len() as f64;
+    let hits = samples
+        .iter()
+        .filter(|(projected, actual)| (*projected > 0.0) == (*actual > 0.0))
+        .count();
+    let picked: Vec<f64> = samples
+        .iter()
+        .filter(|(projected, _)| *projected > 0.0)
+        .map(|(_, actual)| *actual)
+        .collect();
     Some(ErrorMetric {
         method: method.to_owned(),
         mean_abs_error: mean,
         stddev_abs_error: variance.sqrt(),
-        sample_count: errors.len(),
+        hit_rate: Some(hits as f64 / samples.len() as f64 * 100.0),
+        pick_return: average(&picked),
+        sample_count: samples.len(),
     })
+}
+
+fn average(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
 #[cfg(test)]
@@ -719,5 +752,48 @@ mod tests {
         assert!((linear.mean_abs_error - 12.5).abs() < 1e-9);
         assert!(linear.stddev_abs_error < 1e-9);
         assert_eq!(linear.sample_count, 2);
+    }
+
+    #[test]
+    fn metrics_report_hit_rate_pick_return_and_no_change_baseline() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::create_schema(&conn).unwrap();
+        let series: Vec<(String, Vec<Price>)> = [
+            ("UP", 10.0, 20.0, 25.0),
+            ("DOWN", 20.0, 10.0, 11.0),
+            ("MISS", 10.0, 20.0, 18.0),
+        ]
+        .into_iter()
+        .map(|(ticker, first, last, target)| {
+            let prices: Vec<Price> = (0..WINDOW)
+                .map(|index| first + (last - first) * index as f64 / (WINDOW - 1) as f64)
+                .chain([target; AHEAD])
+                .enumerate()
+                .map(|(index, close)| Price {
+                    date: format!("2025-02-{:02}", index + 1),
+                    close,
+                })
+                .collect();
+            (ticker.to_owned(), prices)
+        })
+        .collect();
+        calculate_metrics(&conn, &series, &Network::new(), "2025-01-31").unwrap();
+        let metrics = db::metrics(&conn).unwrap();
+        let linear = metrics
+            .iter()
+            .find(|metric| metric.method == LINEAR)
+            .unwrap();
+        let baseline = metrics
+            .iter()
+            .find(|metric| metric.method == NO_CHANGE)
+            .unwrap();
+
+        // Linear projects +12.5%, -25%, +12.5%; actual changes are +25%, +10%, -10%.
+        assert!((linear.hit_rate.unwrap() - 100.0 / 3.0).abs() < 1e-9);
+        assert!((linear.pick_return.unwrap() - 7.5).abs() < 1e-9);
+        assert!((baseline.mean_abs_error - 15.0).abs() < 1e-9);
+        assert!(baseline.hit_rate.is_none());
+        assert!((baseline.pick_return.unwrap() - 25.0 / 3.0).abs() < 1e-9);
+        assert_eq!(baseline.sample_count, 3);
     }
 }

@@ -29,10 +29,10 @@
     </section>
     <section>
       <h2>Historical forecast error</h2>
-      <p class="muted">Walk-forward holdout; mean and standard deviation of the absolute gap between projected and actual five-session % change from each window's last close, in percentage points (pp).</p>
+      <p class="muted">Walk-forward holdout. Errors are absolute gaps between projected and actual five-session % change from each window's last close, in percentage points (pp). The "no change" baseline always projects 0%. Hit rate is how often a method correctly projected whether the price would rise. Pick return is the average actual change of the samples a method projected to rise; for "no change", it is the average of all samples.</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Method</th><th>Mean absolute error</th><th>Std. deviation</th><th>Samples</th></tr></thead>
+          <thead><tr><th>Method</th><th>Mean absolute error</th><th>Std. deviation</th><th>Hit rate</th><th>Pick return</th><th>Samples</th></tr></thead>
           <tbody>{{metrics}}</tbody>
         </table>
       </div>

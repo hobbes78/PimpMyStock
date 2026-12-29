@@ -22,8 +22,9 @@ pub fn build(conn: &Connection, output_dir: &Path) -> Result<()> {
     let all_method_picks = rising_picks(&stock_forecasts, &current_prices, &METHODS);
     let best_methods = metrics
         .iter()
-        .take(2)
         .map(|metric| metric.method.as_str())
+        .filter(|method| METHODS.contains(method))
+        .take(2)
         .collect::<Vec<_>>();
     let best_method_picks = rising_picks(&stock_forecasts, &current_prices, &best_methods);
     let mut body = String::new();
@@ -144,13 +145,20 @@ fn render_pick_list(picks: &[&str], current: &HashMap<String, f64>) -> String {
 
 fn render_metrics(metrics: &[ErrorMetric]) -> String {
     if metrics.is_empty() {
-        return "<tr><td colspan=\"4\">Metrics are not available yet.</td></tr>".to_owned();
+        return "<tr><td colspan=\"6\">Metrics are not available yet.</td></tr>".to_owned();
     }
     metrics
         .iter()
         .map(|metric| {
+            let hit_rate = metric
+                .hit_rate
+                .map_or_else(|| "—".to_owned(), |rate| format!("{rate:.1}%"));
+            let pick_return = metric
+                .pick_return
+                .map_or_else(|| "—".to_owned(), |change| format!("{change:+.2}%"));
             format!(
-                "<tr><td>{}</td><td>{:.2} pp</td><td>{:.2} pp</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{:.2} pp</td><td>{:.2} pp</td><td>{hit_rate}</td>\
+                 <td>{pick_return}</td><td>{}</td></tr>",
                 escape_html(&metric.method),
                 metric.mean_abs_error,
                 metric.stddev_abs_error,
@@ -211,12 +219,24 @@ mod tests {
         db::store_forecasts(&conn, "2025-01-02", &forecasts).unwrap();
         db::store_metrics(
             &conn,
-            &[ErrorMetric {
-                method: "linear".into(),
-                mean_abs_error: 1.0,
-                stddev_abs_error: 0.5,
-                sample_count: 10,
-            }],
+            &[
+                ErrorMetric {
+                    method: "no change".into(),
+                    mean_abs_error: 0.9,
+                    stddev_abs_error: 0.4,
+                    hit_rate: None,
+                    pick_return: Some(0.2),
+                    sample_count: 10,
+                },
+                ErrorMetric {
+                    method: "linear".into(),
+                    mean_abs_error: 1.0,
+                    stddev_abs_error: 0.5,
+                    hit_rate: Some(52.5),
+                    pick_return: Some(0.4),
+                    sample_count: 10,
+                },
+            ],
         )
         .unwrap();
 
@@ -227,11 +247,13 @@ mod tests {
         let output = std::env::temp_dir().join(format!("pimp-my-stock-site-{unique}"));
         build(&conn, &output).unwrap();
         let html = std::fs::read_to_string(output.join("index.html")).unwrap();
-        assert!(html.contains("pick-all"));
+        // No change has the lowest error but is excluded from the lowest-error signal.
+        assert!(html.contains("pick-all pick-accurate"));
         assert!(html.contains("<td data-value=\"100\">$100.00</td>"));
         assert!(html.contains("<td data-value=\"10\">+10.00%</td>"));
         assert!(!html.contains("$110.00"));
-        assert!(html.contains("<td>1.00 pp</td><td>0.50 pp</td>"));
+        assert!(html.contains("<td>0.40 pp</td><td>—</td><td>+0.20%</td>"));
+        assert!(html.contains("<td>0.50 pp</td><td>52.5%</td><td>+0.40%</td>"));
         assert!(html.contains("Test Company"));
         assert!(html.contains("2025-01-02"));
         assert!(!html.contains("{{stocks}}"));

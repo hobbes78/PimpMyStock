@@ -24,12 +24,14 @@ pub struct Forecast {
     pub projected_price: f64,
 }
 
-/// Absolute errors in percentage points of five-session price change.
+/// Errors are in percentage points; hit rate and pick return are percentages.
 #[derive(Debug, Clone)]
 pub struct ErrorMetric {
     pub method: String,
     pub mean_abs_error: f64,
     pub stddev_abs_error: f64,
+    pub hit_rate: Option<f64>,
+    pub pick_return: Option<f64>,
     pub sample_count: usize,
 }
 
@@ -42,6 +44,11 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn create_schema(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 2 {
+        // Older metrics are in dollars or lack hit rates, pick returns and the baseline.
+        conn.execute_batch("DROP TABLE IF EXISTS error_metrics; PRAGMA user_version = 2;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS stocks (
             ticker TEXT PRIMARY KEY,
@@ -75,6 +82,8 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
             method TEXT PRIMARY KEY,
             mean_abs_error REAL NOT NULL,
             stddev_abs_error REAL NOT NULL,
+            hit_rate REAL,
+            pick_return REAL,
             sample_count INTEGER NOT NULL,
             computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
@@ -85,11 +94,6 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
             trained_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );",
     )?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        // Version 0 stored metrics as dollar errors.
-        conn.execute_batch("DELETE FROM error_metrics; PRAGMA user_version = 1;")?;
-    }
     Ok(())
 }
 
@@ -276,11 +280,14 @@ pub fn store_metrics(conn: &Connection, metrics: &[ErrorMetric]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO error_metrics(method, mean_abs_error, stddev_abs_error, sample_count)
-             VALUES(?1, ?2, ?3, ?4)
+            "INSERT INTO error_metrics
+               (method, mean_abs_error, stddev_abs_error, hit_rate, pick_return, sample_count)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(method) DO UPDATE SET
                mean_abs_error=excluded.mean_abs_error,
                stddev_abs_error=excluded.stddev_abs_error,
+               hit_rate=excluded.hit_rate,
+               pick_return=excluded.pick_return,
                sample_count=excluded.sample_count,
                computed_at=CURRENT_TIMESTAMP",
         )?;
@@ -289,6 +296,8 @@ pub fn store_metrics(conn: &Connection, metrics: &[ErrorMetric]) -> Result<()> {
                 metric.method,
                 metric.mean_abs_error,
                 metric.stddev_abs_error,
+                metric.hit_rate,
+                metric.pick_return,
                 metric.sample_count
             ])?;
         }
@@ -299,7 +308,7 @@ pub fn store_metrics(conn: &Connection, metrics: &[ErrorMetric]) -> Result<()> {
 
 pub fn metrics(conn: &Connection) -> Result<Vec<ErrorMetric>> {
     let mut stmt = conn.prepare(
-        "SELECT method, mean_abs_error, stddev_abs_error, sample_count
+        "SELECT method, mean_abs_error, stddev_abs_error, hit_rate, pick_return, sample_count
          FROM error_metrics ORDER BY mean_abs_error",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -307,7 +316,9 @@ pub fn metrics(conn: &Connection) -> Result<Vec<ErrorMetric>> {
             method: row.get(0)?,
             mean_abs_error: row.get(1)?,
             stddev_abs_error: row.get(2)?,
-            sample_count: row.get::<_, usize>(3)?,
+            hit_rate: row.get(3)?,
+            pick_return: row.get(4)?,
+            sample_count: row.get::<_, usize>(5)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -375,21 +386,34 @@ mod tests {
     }
 
     #[test]
-    fn schema_upgrade_clears_only_legacy_dollar_metrics() {
+    fn schema_upgrade_replaces_older_metrics_table() {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE error_metrics (
+                method TEXT PRIMARY KEY,
+                mean_abs_error REAL NOT NULL,
+                stddev_abs_error REAL NOT NULL,
+                sample_count INTEGER NOT NULL
+            );
+            INSERT INTO error_metrics VALUES('linear', 5.0, 1.0, 3);
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
         create_schema(&conn).unwrap();
+        assert!(metrics(&conn).unwrap().is_empty());
+
         let metric = ErrorMetric {
             method: "linear".into(),
-            mean_abs_error: 5.0,
+            mean_abs_error: 4.0,
             stddev_abs_error: 1.0,
+            hit_rate: Some(51.0),
+            pick_return: None,
             sample_count: 3,
         };
         store_metrics(&conn, &[metric]).unwrap();
         create_schema(&conn).unwrap();
-        assert_eq!(metrics(&conn).unwrap().len(), 1);
-
-        conn.pragma_update(None, "user_version", 0).unwrap();
-        create_schema(&conn).unwrap();
-        assert!(metrics(&conn).unwrap().is_empty());
+        let stored = metrics(&conn).unwrap();
+        assert_eq!(stored[0].hit_rate, Some(51.0));
+        assert_eq!(stored[0].pick_return, None);
     }
 }
