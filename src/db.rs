@@ -53,6 +53,10 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
         // Older versions stored one network per database or trained on squared error.
         conn.execute_batch("DROP TABLE IF EXISTS model_weights; PRAGMA user_version = 4;")?;
     }
+    if version < 5 {
+        // Version 4 scored errors on only about 21 dates shared by all stocks.
+        conn.execute_batch("DROP TABLE IF EXISTS error_metrics; PRAGMA user_version = 5;")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS stocks (
             ticker TEXT PRIMARY KEY,
@@ -428,6 +432,10 @@ mod tests {
         let stored = metrics(&conn).unwrap();
         assert_eq!(stored[0].hit_rate, Some(51.0));
         assert_eq!(stored[0].pick_return, None);
+
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        create_schema(&conn).unwrap();
+        assert!(metrics(&conn).unwrap().is_empty());
     }
 
     #[test]

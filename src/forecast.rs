@@ -561,8 +561,8 @@ fn calculate_metrics(
             continue;
         };
         let end = prices.len() - WINDOW - AHEAD;
-        let step = ((end.saturating_sub(first) + 1) / 20).max(1);
-        for start in (first..=end).step_by(step) {
+        // Every non-overlapping period, so a few market-wide weeks can't dominate the scores.
+        for start in (first..=end).step_by(AHEAD) {
             let values: Vec<f64> = prices[start..start + WINDOW]
                 .iter()
                 .map(|price| price.close)
@@ -947,5 +947,27 @@ mod tests {
         let windows: Vec<&[Price]> = windows.iter().map(Vec::as_slice).collect();
         let network = train_network(Encoding::DailyReturns, &windows);
         assert!((network.forecast(&[100.0; WINDOW]) - 101.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn metrics_score_every_non_overlapping_period_after_the_cutoff() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::create_schema(&conn).unwrap();
+        let first_day = NaiveDate::from_ymd_opt(2025, 2, 1).unwrap();
+        let prices: Vec<Price> = (0..WINDOW + 3 * AHEAD)
+            .map(|index| Price {
+                date: (first_day + chrono::Days::new(index as u64)).to_string(),
+                close: 100.0 + index as f64,
+            })
+            .collect();
+        let networks = NETWORKS.map(|(method, encoding)| (method, Network::new(encoding)));
+        calculate_metrics(&conn, &[("TEST".to_owned(), prices)], &networks, "2025-01-31").unwrap();
+        let linear = db::metrics(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|metric| metric.method == LINEAR)
+            .unwrap();
+        // Windows ending on sessions 21, 26 and 31, each scored on the following five sessions.
+        assert_eq!(linear.sample_count, 3);
     }
 }
